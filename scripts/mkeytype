@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+#
+# Type text into an app (Safari by default) by sending real key-code events
+# instead of osascript's `keystroke`, which only injects unicode text and is
+# ignored/mis-decoded by browser-based terminals (xterm.js, noVNC, serial
+# consoles): they rebuild their input from the DOM key event's physical key
+# code and modifier state, so text injection shows up as Home/PageUp escapes,
+# wrong shift state, etc.
+#
+# Every character is translated to (virtual key code, shift, option) with the
+# current keyboard layout via UCKeyTranslate, then posted as HID-level events
+# with explicit Shift/Option presses in between -- the same event stream a
+# human keyboard produces.
+#
+# usage: mkeytype [-a APP] [-d SECONDS] [--dry-run] [--] TEXT...
+#
+#   -a APP        app to activate first (default: Safari, empty: frontmost app)
+#   -d SECONDS    delay between characters (default: 0.10)
+#   --dry-run     show the key code mapping without typing or activating an app
+#
+# examples:
+#   mkeytype '7ylgnKEunQ97gZ'
+#   mkeytype -d 0.2 "$(pbpaste)"
+#   mkeytype --dry-run 'aA1!'    # show char -> keycode map
+#
+# The helper binary is compiled once with swiftc and cached in
+# ~/.cache/mkeytype (override with MKEYTYPE_BUILD_DIR).
+#
+set -euo pipefail
+
+app=Safari
+delay=0.10
+dry_run=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -a)
+            if [[ $# -lt 2 ]]; then echo "mkeytype: -a requires an app name" >&2; exit 2; fi
+            app="$2"
+            shift 2
+            ;;
+        -d)
+            if [[ $# -lt 2 ]]; then echo "mkeytype: -d requires a delay" >&2; exit 2; fi
+            delay="$2"
+            shift 2
+            ;;
+        --dry-run)
+            dry_run=(--dry-run)
+            shift
+            ;;
+        -h|--help)
+            sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*) echo "mkeytype: bad option $1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    echo "mkeytype: no text to type" >&2
+    exit 2
+fi
+
+text="$*"
+
+build_dir="${MKEYTYPE_BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mkeytype}"
+source_file="$build_dir/keytype.swift"
+binary="$build_dir/keytype"
+
+mkdir -p "$build_dir"
+cat > "$source_file.new" <<'SWIFT'
+import Foundation
+import Carbon.HIToolbox
+import CoreGraphics
+
+// Translate a physical key code + Carbon modifiers into the text this layout
+// produces for it -- the same translation the real keyboard path uses.
+final class Keymap {
+    private var layoutData: CFData?
+    private var layout: UnsafePointer<UCKeyboardLayout>?
+
+    init?() {
+        guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let prop = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(prop).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        layoutData = data
+        layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+    }
+
+    func text(keyCode: UInt16, carbonModifiers: UInt32) -> String? {
+        guard let layout = layout else { return nil }
+        var deadKeyState: UInt32 = 0
+        var buffer = [UniChar](repeating: 0, count: 8)
+        var length = 0
+        let status = UCKeyTranslate(layout, keyCode, UInt16(kUCKeyActionDown),
+                                    carbonModifiers >> 8, UInt32(LMGetKbdType()),
+                                    OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                    &deadKeyState, buffer.count, &length, &buffer)
+        guard status == noErr, length > 0 else { return nil }
+        return String(utf16CodeUnits: buffer, count: length)
+    }
+}
+
+struct Keystroke { let keyCode: CGKeyCode; let shift: Bool; let option: Bool }
+
+let leftShift: CGKeyCode = 56
+let leftOption: CGKeyCode = 58
+let returnKey: CGKeyCode = 36
+let tabKey: CGKeyCode = 48
+
+let combos: [(UInt32, Bool, Bool)] = [
+    (0, false, false),
+    (UInt32(shiftKey), true, false),
+    (UInt32(optionKey), false, true),
+    (UInt32(shiftKey | optionKey), true, true),
+]
+
+func buildLookup(_ keymap: Keymap) -> [UniChar: Keystroke] {
+    var lookup: [UniChar: Keystroke] = [:]
+    for (mods, shift, option) in combos {
+        for code in 0..<128 {
+            // Keypad keys produce the same characters but are a different key
+            // identity in terminals (application keypad mode), so prefer the
+            // main block; they are never reached for ASCII this way anyway.
+            if code >= 65 && code <= 92 { continue }
+            guard let text = keymap.text(keyCode: UInt16(code), carbonModifiers: mods),
+                  let unit = text.utf16.first, text.utf16.count == 1 else { continue }
+            if lookup[unit] == nil {
+                lookup[unit] = Keystroke(keyCode: CGKeyCode(code), shift: shift, option: option)
+            }
+        }
+    }
+    return lookup
+}
+
+// -- event posting -----------------------------------------------------------
+
+let hidSource = CGEventSource(stateID: .hidSystemState)
+
+func post(_ keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) {
+    guard let event = CGEvent(keyboardEventSource: hidSource, virtualKey: keyCode, keyDown: down) else { return }
+    event.flags = flags
+    event.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+    event.post(tap: .cghidEventTap)
+}
+
+func describe(_ c: Character) -> String {
+    String(format: "U+%04X %@", c.unicodeScalars.first!.value, String(c).debugDescription)
+}
+
+// -- arguments ---------------------------------------------------------------
+
+var delay: Double = 0.1
+var dryRun = false
+var textArgs: [String] = []
+
+var rest = Array(CommandLine.arguments.dropFirst())
+while !rest.isEmpty {
+    let arg = rest.removeFirst()
+    switch arg {
+    case "--": textArgs.append(contentsOf: rest); rest = []
+    case "--delay", "-d":
+        guard let value = rest.first, let parsed = Double(value) else {
+            FileHandle.standardError.write("keytype: --delay needs a number\n".data(using: .utf8)!)
+            exit(2)
+        }
+        rest.removeFirst()
+        delay = parsed
+    case "--dry-run": dryRun = true
+    case "-h", "--help":
+        print("usage: keytype [-d seconds] [--dry-run] -- TEXT")
+        exit(0)
+    default: textArgs.append(arg)
+    }
+}
+
+let text = textArgs.joined(separator: " ")
+
+guard let keymap = Keymap() else {
+    FileHandle.standardError.write("keytype: cannot read the current keyboard layout\n".data(using: .utf8)!)
+    exit(1)
+}
+
+let lookup = buildLookup(keymap)
+
+if dryRun {
+    for char in text {
+        if char == "\n" || char == "\r" {
+            print("newline -> keycode \(returnKey) (return)")
+        } else if char == "\t" {
+            print("tab -> keycode \(tabKey) (tab)")
+        } else if char.unicodeScalars.count == 1, let unit = char.utf16.first, let k = lookup[unit] {
+            var mods: [String] = []
+            if k.shift { mods.append("shift") }
+            if k.option { mods.append("option") }
+            print("\(describe(char)) -> keycode \(k.keyCode) modifiers: \(mods.isEmpty ? "none" : mods.joined(separator: "+"))")
+        } else {
+            print("\(describe(char)) -> not on this layout, falls back to a unicode-text event")
+        }
+    }
+    exit(0)
+}
+
+// -- typing ------------------------------------------------------------------
+
+var shiftIsDown = false
+var optionIsDown = false
+let charDelay = useconds_t(max(delay, 0) * 1_000_000)
+
+func setShift(_ down: Bool) {
+    guard shiftIsDown != down else { return }
+    shiftIsDown = down
+    post(leftShift, down: down, flags: down ? .maskShift : [])
+    usleep(25_000)
+}
+
+func setOption(_ down: Bool) {
+    guard optionIsDown != down else { return }
+    optionIsDown = down
+    post(leftOption, down: down, flags: down ? .maskAlternate : [])
+    usleep(25_000)
+}
+
+func typeKey(_ keyCode: CGKeyCode) {
+    var flags: CGEventFlags = []
+    if shiftIsDown { flags.insert(.maskShift) }
+    if optionIsDown { flags.insert(.maskAlternate) }
+    post(keyCode, down: true, flags: flags)
+    usleep(12_000)
+    post(keyCode, down: false, flags: flags)
+}
+
+for char in text {
+    if char == "\n" || char == "\r" {
+        setShift(false); setOption(false)
+        typeKey(returnKey)
+    } else if char == "\t" {
+        setShift(false); setOption(false)
+        typeKey(tabKey)
+    } else if char.unicodeScalars.count == 1, let unit = char.utf16.first, let k = lookup[unit] {
+        setShift(k.shift)
+        setOption(k.option)
+        typeKey(k.keyCode)
+        // Release modifiers immediately so no state leaks into the next key.
+        setShift(false)
+        setOption(false)
+    } else {
+        // Not representable by a key on this layout: fall back to the same
+        // unicode-text injection osascript's `keystroke` uses.
+        setShift(false); setOption(false)
+        if let down = CGEvent(keyboardEventSource: hidSource, virtualKey: 0, keyDown: true),
+           let up = CGEvent(keyboardEventSource: hidSource, virtualKey: 0, keyDown: false) {
+            let utf16 = Array(String(char).utf16)
+            down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+            up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+    usleep(charDelay)
+}
+
+setShift(false)
+setOption(false)
+SWIFT
+
+if [[ ! -x "$binary" ]] || ! cmp -s "$source_file" "$source_file.new"; then
+    mv "$source_file.new" "$source_file"
+    mkdir -p "$build_dir/tmp" "$build_dir/mc"
+    if ! TMPDIR="$build_dir/tmp" xcrun swiftc -module-cache-path "$build_dir/mc" \
+            -O -o "$binary" "$source_file" >"$build_dir/build.log" 2>&1; then
+        echo "mkeytype: failed to build helper, see $build_dir/build.log" >&2
+        head -20 "$build_dir/build.log" >&2
+        exit 1
+    fi
+else
+    rm -f "$source_file.new"
+fi
+
+if [[ -n "$app" && ${#dry_run[@]} -eq 0 ]]; then
+    osascript -e "tell application \"$app\" to activate" >/dev/null
+    sleep 0.6
+fi
+
+exec "$binary" ${dry_run[@]+"${dry_run[@]}"} --delay "$delay" -- "$text"

@@ -36,6 +36,7 @@ brew "just"
 brew "yarn"
 brew "playwright-cli"
 brew "ollama"
+brew "spoofdpi"
 
 cask "font-source-code-pro"
 cask "wezterm"

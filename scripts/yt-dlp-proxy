@@ -3,6 +3,5 @@
 # Usage: yt-dlp-proxy -S res:1080 <url>
 
 yt-dlp --proxy http://127.0.0.1:8080 \
-    -c --retries 25 --fragment-retries 25 --retry-sleep exp=1:10 \
-    --limit-rate 3M \
+    -c --retries 2000 --fragment-retries 1000 --retry-sleep exp=1:10 \
     "${@:1}"

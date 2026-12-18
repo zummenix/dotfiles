@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+
+# A helper script to run a tool after selecting a file through fzf.
+# Usage: mfzf <tool>
+
+if test -z "$1"; then
+    echo "Usage: mfzf <tool>"
+    exit 1
+fi
+
+fzf --print0 | xargs -0 -I {} "$1" "{}"
